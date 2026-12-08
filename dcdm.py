@@ -114,8 +114,8 @@ class MDDM(nn.Module):
                  
         self.model = model 
         self.T = timesteps   
-        self.gamma_max = 1
-        self.loss_fn = nn.MSELoss() 
+        self.gamma_max = 10
+        self.loss_fn = nn.L1Loss() 
         self.lpip_fn = lpips.LPIPS(net='alex')
         for p in self.lpip_fn.parameters():
             p.requires_grad = False
@@ -124,49 +124,69 @@ class MDDM(nn.Module):
         
     def generate_random_timesteps(self, batch): 
         timesteps = torch.randint(
-            0, int(1.2*(self.T + 1)), (batch, 1)).long().clamp(0,self.T)  
+            0, int(1.2*(self.T + 1)), (batch, 1)).long().clamp(0,self.T)  # 0~1000 
         return timesteps 
     
-    def _generate_alpha(self, t): 
+    def _generate_alpha(self, t):
+        """ t∈{0,1,...,999,1000}. (0,1)={0.000,0.001, ..., 1.000}"""
         return t.float() / self.T 
 
-    def _generate_gamma(self,t): 
-        return t.float() / self.T * self.gamma_max + 0.001  
+    def _generate_gamma(self,t):
+        """ t∈{0,1,...,999,1000}. (0,1)={0.000,0.001, ..., 1.000}"""
+        return torch.clamp(t.float() / self.T * self.gamma_max, min=0.001) # avoid divided by zero 
      
     def _sinkhorn_solve(self, x_ts, x_hq, gamma_t=0.1, n_iters=50): 
         B, N, C, H, W = x_ts.shape
         device = x_ts.device 
         mu_flat = x_ts.view(B, N, -1)        
-        x0_flat = x_hq.view(B, 1, -1)        
+        x0_flat = x_hq.view(B, 1, -1)         
         C = ((mu_flat - x0_flat) ** 2).sum(dim=-1, keepdim=True)   
         r = torch.ones(B, N, 1, device=device) / N    
-        c = torch.ones(B, 1, 1, device=device)         
+        c = torch.ones(B, 1, 1, device=device)        
         K = torch.exp(-C / gamma_t)  
         u = torch.ones(B, N, 1, device=device) / N    
         v = torch.ones(B, 1, 1, device=device)         
          
         for _ in range(n_iters): 
             u = r / (K * v) 
-            v = c / ((K.transpose(1, 2) @ u))   
+            v = c / ((K.transpose(1, 2) @ u)) 
          
         P = u * K * v  
         omega_t = P.squeeze(-1)  
         omega_t = omega_t / omega_t.sum(dim=-1, keepdim=True)  
         return omega_t
     
-    def _fast_solve(self, x_ts, x_hq, gamma_t=0.1, n_iters=None): 
+    def _fast_solve(self, x_ts, x_hq, gamma_t=None, dist_type='cosine'): 
         B, N, C, H, W = x_ts.shape
         device = x_ts.device
         dtype = x_ts.dtype
  
         if x_hq.dim() == 5:
-            x_hq = x_hq.squeeze(1)   
+            x_hq = x_hq.squeeze(1)  
  
-        mu_flat = x_ts.reshape(B, N, -1)     
-        x0_flat = x_hq.reshape(B, 1, -1)      
+        mu_flat = x_ts.reshape(B, N, -1) 
+        x0_flat = x_hq.reshape(B, 1, -1) 
  
-        dist = ((mu_flat - x0_flat) ** 2).mean(dim=-1)  
- 
+        if dist_type == 'l1':
+            dist = torch.abs(mu_flat - x0_flat).mean(dim=-1)  
+        elif dist_type == 'l2':
+            dist = ((mu_flat - x0_flat) ** 2).mean(dim=-1)  
+        elif dist_type == 'cosine': 
+            mu_norm = torch.norm(mu_flat, dim=-1, keepdim=True) 
+            x0_norm = torch.norm(x0_flat, dim=-1, keepdim=True)  
+            cos_sim = (mu_flat * x0_flat).sum(dim=-1) / (mu_norm.squeeze(-1) * x0_norm.squeeze(-1) + 1e-8)  
+            dist = 1 - cos_sim  
+        elif dist_type == 'lpips': 
+            dist = torch.zeros(B, N, device=device, dtype=dtype)
+            for b in range(B):
+                for n in range(N): 
+                    pred_norm = x_ts[b, n:n+1] * 2 - 1
+                    target_norm =  x_hq[b:b+1] * 2 - 1  
+                    with torch.no_grad():
+                        dist[b, n] = self.lpip_fn(pred_norm, target_norm).mean()
+        else:
+            raise ValueError(f"Unknown dist_type: {dist_type}. Choose from 'l1', 'l2', 'cosine', 'lpips'")
+        
         if not torch.is_tensor(gamma_t):
             gamma_t = torch.tensor(gamma_t, device=device, dtype=dtype)
         else:
@@ -182,28 +202,27 @@ class MDDM(nn.Module):
             raise ValueError(f"Unsupported gamma_t shape: {gamma_t.shape}")
 
         gamma_t = gamma_t.view(B, 1).clamp_min(1e-8) 
-        logits = -dist / gamma_t              
-        omega_t = torch.softmax(logits, dim=1)   
+        logits = - dist / gamma_t              # [B,N] 
+        omega_t = torch.softmax(logits, dim=1)  # [B,N]
 
         return omega_t
         
-    def _dynamic_center(self, x_lqs, x_hq, t): 
+    def _dynamic_center(self, x_lqs, x_hq, t, center = True): 
         B, N, C, H, W = x_lqs.shape
         alpha_t = self._generate_alpha(t)       
         gamma_t = self._generate_gamma(t)  
         x_hq_expand = x_hq.view(B, 1, C, H, W).expand(B, N, C, H, W)
-        t_u = alpha_t.view(-1, 1, 1, 1, 1).expand_as(x_lqs) 
+        t_u = alpha_t.view(-1, 1, 1, 1, 1).expand_as(x_lqs)  
         x_ts = (1 - t_u) * x_hq_expand + t_u * x_lqs 
-        # omega_t = self._sinkhorn_solve(x_ts, x_hq, gamma_t, n_iters=50) 
-        omega_t = self._fast_solve(x_ts, x_hq, gamma_t)  
+        # omega_t = self._sinkhorn_solve(x_ts, x_hq, gamma_t, n_iters=50)  
+        omega_t = self._fast_solve(x_lqs if center else x_ts, x_hq, gamma_t) 
         omega_t_expand = omega_t.view(B, N, 1, 1, 1) 
-        mu_phi = (omega_t_expand * x_lqs).sum(dim=1)  # [B,C,H,W] 
-        mu_t = (omega_t_expand * x_ts).sum(dim=1)  # [B,C,H,W]  
+        mu_t = (omega_t_expand * x_ts).sum(dim=1)  
+        mu_phi = (omega_t_expand * x_lqs).sum(dim=1) 
         t_v = alpha_t.view(-1, 1, 1, 1).expand_as(x_hq)  
         x_t = (1 - t_v) * x_hq  + t_v * mu_phi 
         return x_t, mu_t, mu_phi, omega_t, alpha_t.view(B, 1)
-     
-
+      
     def forward(self, x_lqs, x_hq):  
         device = x_hq.device 
         b, c, h, w = x_hq.shape  
@@ -215,7 +234,7 @@ class MDDM(nn.Module):
         return loss
 
     @torch.no_grad()
-    def sample(self, x_lqs, num_steps=50, schedule="linear",power=2.0, clamp=True,): 
+    def sample(self, x_lqs, num_steps=10, schedule="linear",power=2.0, clamp=True,): 
         B, N, C, H, W = x_lqs.shape
         device = x_lqs.device
         dtype = x_lqs.dtype
@@ -246,6 +265,7 @@ class MDDM(nn.Module):
  
         if clamp:
             x = x.clamp(0.0, 1.0) 
+            
         for i in range(len(timesteps) - 1):
             t_val = timesteps[i].item()
             s_val = timesteps[i + 1].item()
@@ -256,7 +276,7 @@ class MDDM(nn.Module):
             alpha_t = self._generate_alpha(t).view(B, 1, 1, 1)
             alpha_s = self._generate_alpha(s).view(B, 1, 1, 1)
 
-            x0_hat = self.model(x_lqs, t )
+            x0_hat = self.model(x, x_lqs, t)
             
             if clamp:
                 x0_hat = x0_hat.clamp(0.0, 1.0)
@@ -275,5 +295,4 @@ class MDDM(nn.Module):
 
 if __name__ == '__main__':
     print('Hello World')  
-    
     print('Finished')
