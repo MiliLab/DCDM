@@ -168,9 +168,9 @@ class MDDM(nn.Module):
         x0_flat = x_hq.reshape(B, 1, -1) 
  
         if dist_type == 'l1':
-            dist = torch.abs(mu_flat - x0_flat).mean(dim=-1)  
+            dist = torch.abs(mu_flat - x0_flat).sum(dim=-1) 
         elif dist_type == 'l2':
-            dist = ((mu_flat - x0_flat) ** 2).mean(dim=-1)  
+            dist = ((mu_flat - x0_flat) ** 2).sum(dim=-1) 
         elif dist_type == 'cosine': 
             mu_norm = torch.norm(mu_flat, dim=-1, keepdim=True) 
             x0_norm = torch.norm(x0_flat, dim=-1, keepdim=True)  
