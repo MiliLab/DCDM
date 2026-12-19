@@ -124,7 +124,7 @@ class MDDM(nn.Module):
         
     def generate_random_timesteps(self, batch): 
         timesteps = torch.randint(
-            0, int(1.2*(self.T + 1)), (batch, 1)).long().clamp(0,self.T)  # 0~1000 
+            0, int((self.T + 1)), (batch, 1)).long().clamp(0,self.T)  # 0~1000 
         return timesteps 
     
     def _generate_alpha(self, t):
@@ -180,8 +180,8 @@ class MDDM(nn.Module):
             dist = torch.zeros(B, N, device=device, dtype=dtype)
             for b in range(B):
                 for n in range(N): 
-                    pred_norm = x_ts[b, n:n+1] * 2 - 1
-                    target_norm =  x_hq[b:b+1] * 2 - 1  
+                    pred_norm = x_ts[b, n:n+1]  
+                    target_norm =  x_hq[b:b+1] 
                     with torch.no_grad():
                         dist[b, n] = self.lpip_fn(pred_norm, target_norm).mean()
         else:
@@ -254,17 +254,13 @@ class MDDM(nn.Module):
 
         timesteps = torch.unique_consecutive(timesteps)
 
-        # Ensure start/end
         if timesteps[0].item() != self.T:
             timesteps = torch.cat([torch.tensor([self.T], device=device, dtype=torch.long), timesteps, ])
 
         if timesteps[-1].item() != 0:
             timesteps = torch.cat([timesteps,torch.tensor([0], device=device, dtype=torch.long),])
 
-        x = x_lqs.mean(dim=1)  # [B, C, H, W]
- 
-        if clamp:
-            x = x.clamp(0.0, 1.0) 
+        x = x_lqs.mean(dim=1)  
             
         for i in range(len(timesteps) - 1):
             t_val = timesteps[i].item()
@@ -276,10 +272,7 @@ class MDDM(nn.Module):
             alpha_t = self._generate_alpha(t).view(B, 1, 1, 1)
             alpha_s = self._generate_alpha(s).view(B, 1, 1, 1)
 
-            x0_hat = self.model(x, x_lqs, t)
-            
-            if clamp:
-                x0_hat = x0_hat.clamp(0.0, 1.0)
+            x0_hat = self.model(x, x_lqs, t) 
   
             _, mu_t, mu_phi_t, omega_t, _ = self._dynamic_center(x_lqs=x_lqs, x_hq=x0_hat, t=t)
             _, mu_s, mu_phi_s, omega_s, _ = self._dynamic_center(x_lqs=x_lqs, x_hq=x0_hat, t=s)
@@ -288,11 +281,10 @@ class MDDM(nn.Module):
             g_t_to_s = mu_phi_s - mu_phi_t
 
             x = x + (alpha_t - alpha_s) * f_t + alpha_s * g_t_to_s
-
-            if clamp:
-                x = x.clamp(0.0, 1.0) 
+ 
         return x 
 
 if __name__ == '__main__':
     print('Hello World')  
+    
     print('Finished')
